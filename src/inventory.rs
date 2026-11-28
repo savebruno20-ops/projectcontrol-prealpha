@@ -1,6 +1,7 @@
 use std::{
     error::Error,
     fmt,
+    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -8,6 +9,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::{
     database::initialize_connection,
+    media::{self, MediaError},
     models::{Product, StockMovement, TipoMovimento},
 };
 
@@ -30,6 +32,8 @@ pub enum InventoryError {
     QuantidadeInvalida,
     EstoqueExcedido,
     DataHoraInvalida,
+    Media(MediaError),
+    FotoNaoAtualizada { causa: String, limpeza: String },
 }
 
 impl fmt::Display for InventoryError {
@@ -47,6 +51,11 @@ impl fmt::Display for InventoryError {
             Self::QuantidadeInvalida => write!(f, "A quantidade deve ser maior que zero"),
             Self::EstoqueExcedido => write!(f, "A quantidade excede o limite suportado"),
             Self::DataHoraInvalida => write!(f, "Não foi possível registrar a data e hora"),
+            Self::Media(error) => write!(f, "Erro ao atualizar foto do produto: {error}"),
+            Self::FotoNaoAtualizada { causa, limpeza } => write!(
+                f,
+                "{causa}; também não foi possível remover a cópia temporária: {limpeza}"
+            ),
         }
     }
 }
@@ -56,6 +65,12 @@ impl Error for InventoryError {}
 impl From<rusqlite::Error> for InventoryError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Database(error)
+    }
+}
+
+impl From<MediaError> for InventoryError {
+    fn from(error: MediaError) -> Self {
+        Self::Media(error)
     }
 }
 
@@ -216,6 +231,71 @@ pub fn produtos_com_estoque_baixo(inventory: &Inventory) -> Result<Vec<Product>,
     Ok(products)
 }
 
+pub fn atualizar_foto_produto(
+    conn: &Connection,
+    produto_id: u64,
+    caminho_origem: impl AsRef<Path>,
+) -> Result<String, InventoryError> {
+    atualizar_foto_produto_em(conn, produto_id, caminho_origem, Path::new("data/images"))
+}
+
+fn atualizar_foto_produto_em(
+    conn: &Connection,
+    produto_id: u64,
+    caminho_origem: impl AsRef<Path>,
+    images_directory: &Path,
+) -> Result<String, InventoryError> {
+    let foto_antiga = conn
+        .query_row(
+            "SELECT caminho_foto FROM products WHERE id = ?1",
+            [produto_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .ok_or(InventoryError::ProdutoNaoEncontrado(produto_id))?;
+    let caminho_novo = media::copiar_imagem_em(produto_id, caminho_origem, images_directory)?;
+
+    match conn.execute(
+        "UPDATE products SET caminho_foto = ?1 WHERE id = ?2",
+        rusqlite::params![caminho_novo, produto_id],
+    ) {
+        Ok(1) => {}
+        Ok(_) => {
+            return Err(limpar_copia_apos_falha(
+                &caminho_novo,
+                images_directory,
+                InventoryError::ProdutoNaoEncontrado(produto_id),
+            ));
+        }
+        Err(error) => {
+            return Err(limpar_copia_apos_falha(
+                &caminho_novo,
+                images_directory,
+                InventoryError::Database(error),
+            ));
+        }
+    }
+
+    if let Some(foto_antiga) = foto_antiga {
+        media::remover_imagem_em(&foto_antiga, images_directory)?;
+    }
+    Ok(caminho_novo)
+}
+
+fn limpar_copia_apos_falha(
+    caminho_novo: &str,
+    images_directory: &Path,
+    causa: InventoryError,
+) -> InventoryError {
+    match media::remover_imagem_em(caminho_novo, images_directory) {
+        Ok(()) => causa,
+        Err(error) => InventoryError::FotoNaoAtualizada {
+            causa: causa.to_string(),
+            limpeza: error.to_string(),
+        },
+    }
+}
+
 fn product_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Product> {
     Ok(Product {
         id: row.get(0)?,
@@ -268,8 +348,40 @@ fn to_u64(value: i64) -> Result<u64, InventoryError> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
     use super::*;
     use crate::database::initialize_connection;
+
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDirectory(PathBuf);
+
+    impl TempDirectory {
+        fn new() -> Self {
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "projectcontrol-inventory-{timestamp}-{}",
+                NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn novo_estoque() -> Inventory {
         let connection = Connection::open_in_memory().unwrap();
@@ -355,6 +467,49 @@ mod tests {
         assert_eq!(
             listar_movimentacoes(&inventory).unwrap()[0].tipo,
             TipoMovimento::Entrada
+        );
+    }
+
+    #[test]
+    fn substitui_foto_do_produto_e_remove_a_anterior() {
+        let connection = Connection::open_in_memory().unwrap();
+        initialize_connection(&connection).unwrap();
+        let old_path = "data/images/old.png";
+        connection
+            .execute(
+                "INSERT INTO products (nome, descricao, caminho_foto, quantidade, estoque_minimo)
+                 VALUES ('Produto', 'Descrição', ?1, 1, 0)",
+                [old_path],
+            )
+            .unwrap();
+        let produto_id = connection.last_insert_rowid() as u64;
+
+        let temp = TempDirectory::new();
+        let images_directory = temp.0.join("data").join("images");
+        fs::create_dir_all(&images_directory).unwrap();
+        let foto_antiga = images_directory.join("old.png");
+        fs::write(&foto_antiga, b"foto antiga").unwrap();
+        let caminho_origem = temp.0.join("nova.webp");
+        fs::write(&caminho_origem, b"foto nova").unwrap();
+
+        let caminho_novo =
+            atualizar_foto_produto_em(&connection, produto_id, &caminho_origem, &images_directory)
+                .unwrap();
+        let caminho_salvo: String = connection
+            .query_row(
+                "SELECT caminho_foto FROM products WHERE id = ?1",
+                [produto_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        assert_eq!(caminho_salvo, caminho_novo);
+        assert!(caminho_novo.starts_with(&format!("data/images/product_{produto_id}_")));
+        assert!(caminho_novo.ends_with(".webp"));
+        assert!(!foto_antiga.exists());
+        assert_eq!(
+            fs::read(images_directory.join(Path::new(&caminho_novo).file_name().unwrap())).unwrap(),
+            b"foto nova"
         );
     }
 }

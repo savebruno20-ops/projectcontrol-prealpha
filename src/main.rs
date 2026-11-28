@@ -1,5 +1,6 @@
 pub mod database;
 pub mod inventory;
+pub mod media;
 pub mod models;
 
 use inventory::{
